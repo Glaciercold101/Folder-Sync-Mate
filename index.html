@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="app-version" content="1.0.0">
+<meta name="version-url" content="https://raw.githubusercontent.com/glaciercold101/FolderSync/main/version.json">
 <title>Folder Sync — mate</title>
 <style>
   :root { color-scheme: dark; }
@@ -435,6 +437,7 @@
         <label style="display:inline-flex;gap:6px;margin:0;align-items:center"><input type="checkbox" id="chk-trash" checked> Keep overwritten/deleted files in .foldersync-trash</label>
         <label style="display:inline-flex;gap:6px;margin:0;align-items:center"><input type="checkbox" id="chk-verify" checked> Verify after copy</label>
         <label style="display:inline-flex;gap:6px;margin:0;align-items:center"><input type="checkbox" id="chk-awake" checked> Keep screen awake while syncing</label>
+        <label style="display:inline-flex;gap:6px;margin:0;align-items:center"><input type="checkbox" id="chk-rescan"> Re-scan after sync</label>
         <label style="display:inline-flex;gap:6px;margin:0;align-items:center">Speed
           <select id="throttle" style="width:auto;padding:3px 6px;font-size:12px"><option value="0">Full speed</option><option value="20000000">Gentle (~20 MB/s)</option><option value="5000000">Light (~5 MB/s)</option></select></label>
       </div>
@@ -505,7 +508,7 @@
   let dirA = null, dirB = null;
   let lastActions = [];
   let isPaused = false; let isCancelled = false;
-  let busy=false, scanned=false, manifest={}, hasUndo=false, viewLimit=500, viewFilter=null;
+  let scanning=false, busy=false, scanned=false, manifest={}, hasUndo=false, viewLimit=500, viewFilter=null;
   const ALWAYS_SKIP=new Set(['System Volume Information','$RECYCLE.BIN','.Trashes','.Trash','.Spotlight-V100','.fseventsd','desktop.ini','Thumbs.db','.DS_Store']);
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   let onBytes=null;
@@ -692,22 +695,32 @@
   }
   function isExcluded(path, name, regs){ return regs.some(r=>r.test(name)||r.test(path)); }
 
-  async function getAllFiles(root, excludes){
-    const map = new Map(); map.long = []; map.bad = [];
-    const MAX_SAFE = 240; let count = 0;
+  async function getAllFiles(root, excludes, tag, prog){
+    const map = new Map(); map.long = []; map.bad = []; const MAX = 240, CONC = 16;
+    const cancelErr = () => { const e = new Error('Cancelled'); e.name = 'CancelledError'; return e; };
+    const tick = () => { prog[tag]++; if ((prog.A + prog.B) % 100 === 0) progressText.textContent = `Scanning… A: ${prog.A} · B: ${prog.B} items · ${fmtT((performance.now()-prog.t0)/1000)}`; };
     async function walk(handle, prefix){
+      const files = [], dirs = [];
       for await (const [name, entry] of handle.entries()){
+        if (isCancelled) throw cancelErr();
         if (name===TRASH || ALWAYS_SKIP.has(name) || name.startsWith('~$')) continue;
         const rel = prefix ? `${prefix}/${name}` : name;
-        if (rel.length > MAX_SAFE) { map.long.push(rel); continue; }
+        if (rel.length > MAX) { map.long.push(rel); continue; }
         if (isExcluded(rel, name, excludes)) continue;
-        try {
-          if (entry.kind==='directory'){ map.set(rel, {kind:'directory', path: rel}); await walk(entry, rel); }
-          else { const file = await entry.getFile(); map.set(rel, {kind:'file', path: rel, size: file.size, mtime: file.lastModified}); }
-        } catch(e) { if (e.name!=='NotFoundError') map.bad.push({path:rel,reason:friendly(e)}); continue; }
-        count++;
-        if (count % 50 === 0) progressText.textContent = `Scanning… ${count} items — ${rel.length>45?'…'+rel.slice(-42):rel}`;
-        if (count % 500 === 0) await new Promise(r => setTimeout(r,0));
+        (entry.kind==='directory' ? dirs : files).push([rel, entry]);
+      }
+      for (let i=0; i<files.length; i+=CONC){
+        await Promise.all(files.slice(i,i+CONC).map(async ([rel, entry]) => {
+          try { const f = await entry.getFile(); map.set(rel, {kind:'file', path:rel, size:f.size, mtime:f.lastModified}); }
+          catch(e) { if (e.name!=='NotFoundError') map.bad.push({path:rel, reason:friendly(e)}); }
+          tick();
+        }));
+        if (isCancelled) throw cancelErr();
+      }
+      for (const [rel, entry] of dirs){
+        map.set(rel, {kind:'directory', path:rel}); tick();
+        try { await walk(entry, rel); }
+        catch(e) { if (e.name==='CancelledError') throw e; if (e.name!=='NotFoundError') map.bad.push({path:rel, reason:friendly(e)}); }
       }
     }
     await walk(root, ''); return map;
@@ -950,14 +963,16 @@
 
   async function dryRun(){
     if(busy||!currentId||!dirA||!dirB) return;
+    scanning=true; isCancelled=false; isPaused=false; btnCancel.disabled=false;
     setBusy(true); lastActions=[]; viewFilter=null; viewLimit=500; btnDeletes.textContent='🗑️ Check Deletes'; setProgress(10,'Scanning…');
     resultsBody.innerHTML=`<tr><td colspan="5"><div class="empty">Scanning… ⏳</div></td></tr>`;
     try{
       const mode=relMode.value, ex=compileExcludes(relEx.value);
       manifest=(await kvGet('manifest:'+currentId))||{};
-      setProgress(30,'Reading Folder A…'); const mapA=await getAllFiles(dirA,ex);
-      setProgress(60,'Reading Folder B…'); const mapB=await getAllFiles(dirB,ex);
-      setProgress(85,'Comparing…');
+      setProgress(30,'Reading both folders…'); const prog={A:0,B:0,t0:performance.now()};
+      const [mapA,mapB]=await Promise.all([getAllFiles(dirA,ex,'A',prog), getAllFiles(dirB,ex,'B',prog)]);
+      const scanSecs=fmtT((performance.now()-prog.t0)/1000);
+      setProgress(85,`Comparing… (scan took ${scanSecs})`);
       const { actions, skipCount, adopted } = await planActions(mapA,mapB,mode);
       const order={MKDIR:0,MOVE:1,COPY:1,UPDATE:1,CONFLICT:1,DELETE:2,SKIP:3};
       actions.sort((x,y)=>{ const dx=x.path.split('/').length, dy=y.path.split('/').length;
@@ -967,8 +982,8 @@
       lastActions=actions; scanned=true; window._lastMaps={mapA,mapB}; updateCounts(skipCount);
       kvSet('manifest:'+currentId, manifest);
       renderActions(); setProgress(100,'Done'); setTimeout(()=>setProgress(null),800); toast('Dry run complete','ok');
-    }catch(e){ console.error(e); setProgress(null); toast(e.message||'Scan failed','err'); }
-    finally{ setBusy(false); }
+    }catch(e){ console.error(e); setProgress(null); if(e.name==='CancelledError'){ clearPlan(); toast('Scan cancelled','info'); } else toast(e.message||'Scan failed','err'); }
+    finally{ scanning=false; btnCancel.disabled=true; isCancelled=false; setBusy(false); }
   }
 
   async function runAction(a, stamp, trashOn, verify, log){
@@ -1029,7 +1044,7 @@
     const thr=+$('#throttle').value;
     const costTotal=todos.reduce((s,a)=>s+costOf(a),0), prevRate=(await kvGet('rate'))||0; let activeMs=0, costDone=0, nDone=0;
     btnPause.disabled=false; btnPause.textContent='⏸️ Pause'; isPaused=false; btnCancel.disabled=false; isCancelled=false;
-    const stamp=new Date().toISOString().replace(/[:.]/g,'-'), log=[]; let done=0, failed=0, stale=0; const fails=[]; const total=todos.length;
+    const stamp=new Date().toISOString().replace(/[:.]/g,'-'), log=[]; let done=0, failed=0, stale=0; const fails=[], completed=new Set(); const total=todos.length;
     const short=p=>p.length>35?'…'+p.slice(-32):p;
     try{
       for (const a of todos){
@@ -1040,7 +1055,7 @@
           setProgress(pct0,lbl); let lastUi=0;
           onBytes=(n,t)=>{ const now=performance.now(); if(now-lastUi>250){ lastUi=now; setProgress(pct0,`${lbl} — ${fmtB(n)} / ${fmtB(t)} (${Math.round(n/t*100)}%)`); } }; }
         const t0=performance.now();
-        try{ const r=await withRetry(()=>runAction(a,stamp,trashOn,verify,log)); if(r==='stale') stale++; else if(r==='ok'){ done++; const sz=a.source&&a.ss&&a.ss[a.source]?a.ss[a.source][0]:0; if(thr&&sz) await sleep(sz/thr*1000); } }
+        try{ const r=await withRetry(()=>runAction(a,stamp,trashOn,verify,log)); if(r==='stale') stale++; else if(r==='ok'){ done++; completed.add(a); const sz=a.source&&a.ss&&a.ss[a.source]?a.ss[a.source][0]:0; if(thr&&sz) await sleep(sz/thr*1000); } }
         catch(err){
           if(err.name==='CancelledError'){ /* user cancelled mid-file */ }
           else if(err.name==='NotFoundError'){ stale++; }
@@ -1061,7 +1076,9 @@
       setBusy(false); await updUndo();
       if(wasCancelled){ setProgress(null); toast(`Sync cancelled — ${done} changes applied`,'info'); }
       else { setProgress(100,'Sync complete'); setTimeout(()=>setProgress(null),1000);
-        toast(`Finished — ${done} applied${failed?`, ${failed} failed`:''}${stale?`, ${stale} skipped (changed since scan)`:''}`, failed?'err':'ok'); await dryRun(); }
+        toast(`Finished — ${done} applied${failed?`, ${failed} failed`:''}${stale?`, ${stale} skipped (changed since scan)`:''}`, failed?'err':'ok');
+        if($('#chk-rescan').checked) await dryRun();
+        else { lastActions=lastActions.filter(x=>!completed.has(x)); lastActions.forEach((x,i)=>x._i=i); scanned=true; renderActions(); validateReady(); } }
     }
   }
 
@@ -1094,11 +1111,13 @@
     toast(isPaused ? 'Sync paused' : 'Sync resumed', 'info', 1500);
   };
   btnCancel.onclick = () => {
-    if (confirm('Cancel sync? Current file will finish, then stop.')) {
+    if (confirm(scanning?'Cancel the scan?':'Cancel sync? Current file will finish, then stop.')) {
       isCancelled = true; isPaused = false;
       toast('Cancelling...', 'info');
     }
   };
+  relEx.insertAdjacentHTML('afterend','<select id="ex-preset" style="margin-top:6px"><option value="">＋ Add common excludes…</option><option value="node_modules, .git, .svn, __pycache__, .venv">Developer folders</option><option value="Cache, Code Cache, GPUCache, *.log">Caches &amp; logs</option><option value="~$*, *.tmp, *.crdownload, *.part">Temp &amp; lock files</option><option value="*.iso, *.vmdk, *.vdi">Big disk images</option></select>');
+  $('#ex-preset').onchange=e=>{ const v=e.target.value; if(!v) return; const cur=relEx.value.trim().replace(/,\s*$/,''); relEx.value=cur?cur+', '+v:v; e.target.value=''; relEx.oninput(); };
   btnDry.onclick = dryRun; btnSync.onclick = syncNow; btnUndo.onclick = undoLast;
   btnDeletes.onclick = () => {
     if (!lastActions.some(a=>a.type==='DELETE')) { toast('No files to delete','ok'); return; }

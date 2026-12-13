@@ -1,5 +1,7 @@
 {
+  "app": "Folder Sync",
   "version": "2.0.0",
-  "website": "https://glaciercold101.github.io/VerseBox-Online/#app-folder-sync-mate-app",
-  "notes": "Offline, spreadsheets, charts,bulk imports etc. "
+  "website": "https://glaciercold101.github.io/FolderSync/",
+  "notes": "Folder Sync - compare and sync two folders, offline.",
+  "version_url": "https://raw.githubusercontent.com/glaciercold101/FolderSync/main/version.json"
 }
